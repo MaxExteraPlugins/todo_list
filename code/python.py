@@ -11,10 +11,13 @@ from org.telegram.messenger import AndroidUtilities, R as R_tg, LocaleController
 from org.telegram.ui.ActionBar import Theme
 from org.telegram.ui.Components import EditTextBoldCursor, LayoutHelper
 
-from java.lang import Class as JClass
+from java.lang import Class as JClass, System
+from java.lang.ref import WeakReference
 from java import jarray, jint
+from collections import OrderedDict
 
 from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
+from hook_utils import get_private_field, set_private_field
 from android_utils import run_on_ui_thread, OnClickListener, log
 from client_utils import send_text, edit_message, get_messages_controller
 from ui.settings import Header, Text, Divider, Input, Selector
@@ -26,7 +29,7 @@ __id__ = "todo_list"
 __name__ = "Todo List"
 __description__ = "[eng] Interactive task lists in chat. Create: attachment menu → Todo List. Toggle: tap task in card. Edit: tap Edit button or long-press message → Todo List. Customize done/pending markers in settings.\n[ru] Интерактивные списки задач в чате. Создать: три точки в чате → Todo List. Отметить: нажать на задачу в карточке. Редактировать: кнопка Edit или зажать сообщение → Todo List. Маркеры настраиваются в настройках."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.4.4"
+__version__ = "1.4.5"
 __icon__ = "MaxExteraPluginsStickers/21"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
@@ -47,9 +50,12 @@ CARD_TAG_PREFIX = "exteraTodoCard|"
 HEIGHT_TAG_PREFIX = "todoH_"
 
 _plugin_ref = None
-_msg_data_cache = {}
-_card_heights = {}
+_msg_data_cache = OrderedDict()
+_card_heights = OrderedDict()
 _cell_height_state = {}
+_active_todo_cells = set()
+_attached_cell_refs = {}
+_MAX_CACHE_ENTRIES = 200
 
 _CLR_WHITE = Color.parseColor("#FFFFFF")
 _CLR_BLACK = Color.parseColor("#000000")
@@ -359,11 +365,11 @@ def parse_todo(text):
     known_pending = {pe, DEFAULT_PENDING, "⏳", "⠀", "🔄"}
     tasks = []
     done = []
-    for i, l in enumerate(ls[ts:]):
-        tid = i + 1
+    for l in ls[ts:]:
         stripped = l.strip()
         if not stripped:
             continue
+        tid = len(tasks) + 1
         marker, rest = _parse_bracketed_marker(stripped)
         if marker is not None:
             clean_task, had_s = _strip_s_tags(rest)
@@ -396,17 +402,38 @@ def parse_todo(text):
     return {"title": title, "sub": sub, "tasks": tasks, "done": done}
 
 
+def _cell_id(cell):
+    try:
+        return int(System.identityHashCode(cell))
+    except Exception:
+        return id(cell)
+
+
+def _cache_put(cache, key, value):
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = value
+    while len(cache) > _MAX_CACHE_ENTRIES:
+        cache.popitem(last=False)
+
+
 def _get_msg_key(mo):
     try:
-        mid = mo.getId()
-        did = mo.getDialogId()
-        return (did, mid)
+        acc = getattr(mo, "currentAccount", None)
+        if acc is None:
+            from org.telegram.messenger import UserConfig
+            acc = int(UserConfig.selectedAccount)
+        else:
+            acc = int(acc)
+        mid = int(mo.getId())
+        did = int(mo.getDialogId())
+        return (acc, did, mid)
     except Exception:
         return None
 
 
 def _make_card_tag(key, raw):
-    return CARD_TAG_PREFIX + str(key[0]) + ":" + str(key[1]) + ":" + str(hash(raw))
+    return CARD_TAG_PREFIX + str(key[0]) + ":" + str(key[1]) + ":" + str(key[2]) + ":" + str(hash(raw))
 
 
 def _find_card(cell):
@@ -443,10 +470,9 @@ def _find_card_tag(cell):
 
 def _remove_card(cell):
     try:
-        try:
-            cid = cell.hashCode()
-        except Exception:
-            cid = id(cell)
+        cid = _cell_id(cell)
+        _active_todo_cells.discard(cid)
+        _attached_cell_refs.pop(cid, None)
         _cell_height_state.pop(cid, None)
     except Exception:
         pass
@@ -466,21 +492,13 @@ def _remove_card(cell):
 
 def _get_mo_from_cell(cell):
     try:
-        if hasattr(cell, "getMessageObject"):
-            mo = cell.getMessageObject()
-            if mo is not None:
-                return mo
-    except Exception:
-        pass
-    try:
-        mo = cell.JA.currentMessageObject
+        mo = cell.getMessageObject()
         if mo is not None:
             return mo
     except Exception:
         pass
     try:
-        from hook_utils import get_field
-        mo = get_field(cell, "currentMessageObject")
+        mo = get_private_field(cell, "currentMessageObject")
         if mo is not None:
             return mo
     except Exception:
@@ -576,7 +594,8 @@ def _build_card(ctx, parsed, mo, key, card_tag):
             data = _msg_data_cache.get(_key)
             if not data:
                 return
-            m = data.get("mo")
+            m_ref = data.get("mo_ref")
+            m = m_ref.get() if m_ref is not None else None
             if m is None:
                 return
             if not m.isOut():
@@ -624,7 +643,8 @@ def _build_card(ctx, parsed, mo, key, card_tag):
             data = _msg_data_cache.get(_key)
             if not data:
                 return
-            _mo = data.get("mo")
+            m_ref = data.get("mo_ref")
+            _mo = m_ref.get() if m_ref is not None else None
             _parsed = data.get("parsed")
             if not _mo or not _parsed:
                 return
@@ -662,30 +682,36 @@ def _calc_position(cell, mo):
         cell_w = 0
 
     try:
-        c = cell.JA
-        ty = int(c.textY)
-        bw = int(c.backgroundWidth)
-        try:
-            bg_left = int(c.backgroundDrawableLeft)
-        except Exception:
-            if cell_w > 0 and mo.isOut():
-                bg_left = cell_w - bw
-            else:
-                bg_left = 0
+        ty = int(cell.textY)
     except Exception:
         try:
-            from hook_utils import get_field
-            ty = int(get_field(cell, "textY"))
-            bw = int(get_field(cell, "backgroundWidth"))
-            try:
-                bg_left = int(get_field(cell, "backgroundDrawableLeft"))
-            except Exception:
-                if cell_w > 0 and mo.isOut():
-                    bg_left = cell_w - bw
-                else:
-                    bg_left = 0
+            v = get_private_field(cell, "textY")
+            if v is not None:
+                ty = int(v)
         except Exception:
             pass
+
+    try:
+        bw = int(cell.backgroundWidth)
+    except Exception:
+        try:
+            v = get_private_field(cell, "backgroundWidth")
+            if v is not None:
+                bw = int(v)
+        except Exception:
+            pass
+
+    try:
+        v = get_private_field(cell, "backgroundDrawableLeft")
+        if v is not None:
+            bg_left = int(v)
+        elif cell_w > 0 and mo.isOut():
+            bg_left = cell_w - bw
+    except Exception:
+        if cell_w > 0 and mo.isOut():
+            bg_left = cell_w - bw
+        else:
+            bg_left = 0
 
     if bw > 0:
         tx = bg_left + dp(10)
@@ -716,22 +742,20 @@ def _fix_total_height(cell, mo, ch, key=None):
 
         current_total = 0
         try:
-            current_total = int(cell.JA.totalHeight)
+            current_total = int(cell.totalHeight)
         except Exception:
             try:
-                from hook_utils import get_field
-                current_total = int(get_field(cell, "totalHeight"))
+                v = get_private_field(cell, "totalHeight")
+                if v is None:
+                    return
+                current_total = int(v)
             except Exception:
                 return
 
         if current_total <= 0:
             return
 
-        cell_id = 0
-        try:
-            cell_id = cell.hashCode()
-        except Exception:
-            cell_id = id(cell)
+        cell_id = _cell_id(cell)
 
         last_state = _cell_height_state.get(cell_id)
         if last_state and last_state.get("key") == key and last_state.get("modified_total_height") == current_total and last_state.get("ch") == ch:
@@ -740,11 +764,10 @@ def _fix_total_height(cell, mo, ch, key=None):
         new_total = current_total - text_h + ch
         if new_total > 0:
             try:
-                cell.JA.totalHeight = new_total
+                cell.totalHeight = new_total
             except Exception:
                 try:
-                    from hook_utils import set_field
-                    set_field(cell, "totalHeight", new_total)
+                    set_private_field(cell, "totalHeight", new_total)
                 except Exception:
                     pass
             _cell_height_state[cell_id] = {
@@ -854,12 +877,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -884,19 +922,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -919,30 +966,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -998,7 +1049,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -1061,25 +1112,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -1160,26 +1193,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -1193,7 +1208,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -1208,7 +1224,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -1223,11 +1239,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -1235,7 +1252,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -1247,7 +1263,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -1288,7 +1307,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -1361,7 +1380,7 @@ class TodoListPlugin(BasePlugin):
             menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
             text=_L("menu_todo_list", self),
             on_click=self._on_ctx_toggle,
-            icon="msg_check",
+            icon="msg_select",
             item_id="todo_toggle"
         ))
         self._setup_hooks()
@@ -1369,11 +1388,27 @@ class TodoListPlugin(BasePlugin):
     def on_plugin_unload(self):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
-        global _plugin_ref, _msg_data_cache, _card_heights, _cell_height_state
+        global _plugin_ref, _msg_data_cache, _card_heights, _cell_height_state, _active_todo_cells, _attached_cell_refs
         _plugin_ref = None
+        refs = list(_attached_cell_refs.values())
+        _active_todo_cells.clear()
+        _attached_cell_refs.clear()
         _msg_data_cache.clear()
         _card_heights.clear()
         _cell_height_state.clear()
+
+        def cleanup_cells():
+            for ref in refs:
+                try:
+                    cell = ref.get()
+                    if cell is not None:
+                        _remove_card(cell)
+                        cell.requestLayout()
+                        cell.invalidate()
+                except Exception:
+                    pass
+
+        run_on_ui_thread(cleanup_cells)
 
     def _setup_hooks(self):
         if _render_disabled():
@@ -1385,11 +1420,16 @@ class TodoListPlugin(BasePlugin):
 
             class TextHook(MethodHook):
                 def after_hooked_method(self, param):
+                    if _plugin_ref is None:
+                        return
                     try:
                         mo = param.thisObject
-                        if mo is None or mo.messageOwner is None or mo.messageOwner.message is None:
+                        if mo is None or mo.messageOwner is None:
                             return
-                        raw = str(mo.messageOwner.message)
+                        raw_obj = mo.messageOwner.message
+                        if raw_obj is None:
+                            return
+                        raw = str(raw_obj)
                         if not raw.startswith(TODO_PREFIX):
                             return
                         parsed = parse_todo(raw)
@@ -1416,27 +1456,34 @@ class TodoListPlugin(BasePlugin):
 
             class CardHook(MethodHook):
                 def after_hooked_method(self, param):
+                    if _plugin_ref is None:
+                        return
                     try:
                         cell = param.thisObject
+                        cid = _cell_id(cell)
                         mo = param.args[0]
                         if mo is None or mo.messageOwner is None or mo.messageOwner.message is None:
-                            _remove_card(cell)
+                            if cid in _active_todo_cells:
+                                _remove_card(cell)
                             return
                         raw = str(mo.messageOwner.message)
                         if not raw.startswith(TODO_PREFIX):
-                            _remove_card(cell)
+                            if cid in _active_todo_cells:
+                                _remove_card(cell)
                             return
                         parsed = parse_todo(raw)
                         if parsed is None:
-                            _remove_card(cell)
+                            if cid in _active_todo_cells:
+                                _remove_card(cell)
                             return
                         key = _get_msg_key(mo)
                         if key is None:
-                            _remove_card(cell)
+                            if cid in _active_todo_cells:
+                                _remove_card(cell)
                             return
-                        _msg_data_cache[key] = {"mo": mo, "parsed": parsed}
+                        _cache_put(_msg_data_cache, key, {"mo_ref": WeakReference(mo), "parsed": parsed})
                         expected_tag = _make_card_tag(key, raw)
-                        existing_tag = _find_card_tag(cell)
+                        existing_tag = _find_card_tag(cell) if cid in _active_todo_cells else None
                         if existing_tag == expected_tag:
                             existing_card = _find_card(cell)
                             if existing_card is not None:
@@ -1450,17 +1497,23 @@ class TodoListPlugin(BasePlugin):
                                     cell.invalidate()
                                     _fix_total_height(cell, mo, ch, key)
                                     return
-                        _remove_card(cell)
+                        if cid in _active_todo_cells:
+                            _remove_card(cell)
                         plugin._attach_card(cell, mo, parsed, key, raw)
                     except Exception as e:
                         log("TodoList card hook: " + str(e))
 
             class MeasureHook(MethodHook):
                 def after_hooked_method(self, param):
+                    if _plugin_ref is None or not _active_todo_cells:
+                        return
                     try:
                         cell = param.thisObject
+                        if _cell_id(cell) not in _active_todo_cells:
+                            return
                         card = _find_card(cell)
                         if card is None:
+                            _active_todo_cells.discard(_cell_id(cell))
                             return
                         mo = _get_mo_from_cell(cell)
                         if mo is None:
@@ -1473,14 +1526,16 @@ class TodoListPlugin(BasePlugin):
                             ch = _card_heights.get(key, 0)
                         if ch > 0:
                             tx, ty, card_w = _calc_position(cell, mo)
-                            from android.view import View as V
-                            wSpec = V.MeasureSpec.makeMeasureSpec(card_w, V.MeasureSpec.EXACTLY)
-                            hSpec = V.MeasureSpec.makeMeasureSpec(ch, V.MeasureSpec.EXACTLY)
+                            wSpec = View.MeasureSpec.makeMeasureSpec(card_w, View.MeasureSpec.EXACTLY)
+                            hSpec = View.MeasureSpec.makeMeasureSpec(ch, View.MeasureSpec.EXACTLY)
                             card.measure(wSpec, hSpec)
                             _fix_total_height(cell, mo, ch, key)
                             try:
                                 w = cell.getMeasuredWidth()
-                                h = int(cell.JA.totalHeight)
+                                try:
+                                    h = int(cell.totalHeight)
+                                except Exception:
+                                    h = int(get_private_field(cell, "totalHeight") or 0)
                                 if h > 0 and w > 0:
                                     cell.setMeasuredDimension(w, h)
                             except Exception:
@@ -1490,10 +1545,15 @@ class TodoListPlugin(BasePlugin):
 
             class LayoutHook(MethodHook):
                 def after_hooked_method(self, param):
+                    if _plugin_ref is None or not _active_todo_cells:
+                        return
                     try:
                         cell = param.thisObject
+                        if _cell_id(cell) not in _active_todo_cells:
+                            return
                         card = _find_card(cell)
                         if card is None:
+                            _active_todo_cells.discard(_cell_id(cell))
                             return
                         mo = _get_mo_from_cell(cell)
                         if mo is None:
@@ -1538,13 +1598,15 @@ class TodoListPlugin(BasePlugin):
 
             tx, ty, card_w = _calc_position(cell, mo)
 
-            from android.view import View as V
-            wSpec = V.MeasureSpec.makeMeasureSpec(card_w, V.MeasureSpec.EXACTLY)
-            hSpec = V.MeasureSpec.makeMeasureSpec(0, V.MeasureSpec.UNSPECIFIED)
+            wSpec = View.MeasureSpec.makeMeasureSpec(card_w, View.MeasureSpec.EXACTLY)
+            hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
             card.measure(wSpec, hSpec)
             ch = card.getMeasuredHeight()
-            _card_heights[key] = ch
+            _cache_put(_card_heights, key, ch)
             cell.addView(card)
+            cid = _cell_id(cell)
+            _active_todo_cells.add(cid)
+            _attached_cell_refs[cid] = WeakReference(cell)
             card.measure(wSpec, hSpec)
             card.layout(tx, ty, tx + card_w, ty + ch)
             card.invalidate()
@@ -1559,7 +1621,8 @@ class TodoListPlugin(BasePlugin):
             data = _msg_data_cache.get(key)
             if not data:
                 return
-            mo = data.get("mo")
+            m_ref = data.get("mo_ref")
+            mo = m_ref.get() if m_ref is not None else None
             if not mo:
                 return
             raw = str(mo.messageOwner.message)
@@ -1682,8 +1745,8 @@ class TodoListPlugin(BasePlugin):
             bld.set_positive_button(_L("save_btn", self), on_save)
             bld.set_neutral_button(_L("edit_neutral_btn", self), on_edit)
             bld.set_negative_button(LocaleController.getString(R_tg.string.Cancel), None)
-            dialog = bld.show()
-            dialog.setCanceledOnTouchOutside(False)
+            bld.set_canceled_on_touch_outside(False)
+            bld.show()
         except Exception as e:
             log("TodoList toggle dialog: " + str(e))
 
@@ -1816,6 +1879,9 @@ class TodoListPlugin(BasePlugin):
                 if not tt:
                     BulletinHelper.show_error(_L("enter_title_err", self), frag)
                     return
+                if len(tt) > MAX_TITLE_LEN:
+                    BulletinHelper.show_error(_L("title_long_err", self), frag)
+                    return
                 st = se.getText().toString().strip()
                 tasks = []
                 done = []
@@ -1825,6 +1891,9 @@ class TodoListPlugin(BasePlugin):
                         tasks.append(t[:MAX_TASK_LEN])
                         if e["state"]["done"]:
                             done.append(len(tasks))
+                if not tasks:
+                    BulletinHelper.show_error(_L("add_one_task_err", self), frag)
+                    return
                 html = build_html(tt, st, tasks, done)
                 try:
                     edit_message(msg, text=html, parse_mode="HTML")
@@ -1833,8 +1902,8 @@ class TodoListPlugin(BasePlugin):
 
             bld.set_positive_button(_L("save_btn", self), on_save)
             bld.set_negative_button(LocaleController.getString(R_tg.string.Cancel), None)
-            dialog = bld.show()
-            dialog.setCanceledOnTouchOutside(False)
+            bld.set_canceled_on_touch_outside(False)
+            bld.show()
         except Exception as e:
             log("TodoList edit dialog: " + str(e))
 
@@ -1976,8 +2045,8 @@ class TodoListPlugin(BasePlugin):
 
             bld.set_positive_button(_L("send_btn", self), on_send)
             bld.set_negative_button(LocaleController.getString(R_tg.string.Cancel), None)
-            dialog = bld.show()
-            dialog.setCanceledOnTouchOutside(False)
+            bld.set_canceled_on_touch_outside(False)
+            bld.show()
         except Exception as e:
             log("TodoList create: " + str(e))
 
