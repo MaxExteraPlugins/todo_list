@@ -1,8 +1,10 @@
-from android.view import Gravity, View
+from android.app import Dialog
+from android.view import Gravity, View, Window, WindowManager, HapticFeedbackConstants
 from android.widget import FrameLayout, LinearLayout, ScrollView, TextView
-from android.graphics.drawable import GradientDrawable
+from android.graphics.drawable import GradientDrawable, RippleDrawable, ColorDrawable
 from android.content.res import ColorStateList
-from android.graphics import Color, Typeface
+from android.graphics import Typeface
+from android.os import Build
 from android.util import TypedValue
 from android.text import SpannableStringBuilder, Spanned
 from android.text.style import ForegroundColorSpan, AbsoluteSizeSpan
@@ -13,7 +15,7 @@ from org.telegram.ui.Components import EditTextBoldCursor, LayoutHelper
 
 from java.lang import Class as JClass, System
 from java.lang.ref import WeakReference
-from java import jarray, jint
+from java import jarray, jint, jfloat
 from collections import OrderedDict
 
 from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
@@ -29,7 +31,7 @@ __id__ = "todo_list"
 __name__ = "Todo List"
 __description__ = "[eng] Interactive task lists in chat. Create: attachment menu → Todo List. Toggle: tap task in card. Edit: tap Edit button or long-press message → Todo List. Customize done/pending markers in settings.\n[ru] Интерактивные списки задач в чате. Создать: три точки в чате → Todo List. Отметить: нажать на задачу в карточке. Редактировать: кнопка Edit или зажать сообщение → Todo List. Маркеры настраиваются в настройках."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.4.5"
+__version__ = "1.5.0"
 __icon__ = "MaxExteraPluginsStickers/21"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
@@ -57,14 +59,326 @@ _active_todo_cells = set()
 _attached_cell_refs = {}
 _MAX_CACHE_ENTRIES = 200
 
-_CLR_WHITE = Color.parseColor("#FFFFFF")
-_CLR_BLACK = Color.parseColor("#000000")
-_CLR_GRAY = Color.parseColor("#999999")
-_CLR_BLUE = Color.parseColor("#2196F3")
-_CLR_DIVIDER_LIGHT = Color.parseColor("#DDDDDD")
-_CLR_DIVIDER_DARK = Color.parseColor("#333333")
+def _to_jint(v):
+    u = int(v) & 0xFFFFFFFF
+    return u - 0x100000000 if u >= 0x80000000 else u
+
+
+def _argb(a, r, g, b):
+    a = max(0, min(255, int(a)))
+    r = max(0, min(255, int(r)))
+    g = max(0, min(255, int(g)))
+    b = max(0, min(255, int(b)))
+    return _to_jint((a << 24) | (r << 16) | (g << 8) | b)
+
+
+def _rgb_parts(c):
+    u = int(c) & 0xFFFFFFFF
+    return (u >> 16) & 0xFF, (u >> 8) & 0xFF, u & 0xFF
+
+
+def _with_alpha(c, alpha_float):
+    a = max(0, min(255, int(round(float(alpha_float) * 255.0))))
+    r, g, b = _rgb_parts(c)
+    return _argb(a, r, g, b)
+
+
+def _blend_color(c1, c2, ratio):
+    ratio = float(ratio)
+    inv = 1.0 - ratio
+    r1, g1, b1 = _rgb_parts(c1)
+    r2, g2, b2 = _rgb_parts(c2)
+    return _argb(
+        0xFF,
+        int(r1 * inv + r2 * ratio),
+        int(g1 * inv + g2 * ratio),
+        int(b1 * inv + b2 * ratio),
+    )
+
+
+_CLR_WHITE = _to_jint(0xFFFDFBFF)
+_CLR_BLACK = _to_jint(0xFF1A1B20)
+_CLR_GRAY = _to_jint(0xFF8E9099)
+_CLR_BLUE = _to_jint(0xFF3E5AA9)
+_CLR_DIVIDER_LIGHT = _to_jint(0xFFC5C6D0)
+_CLR_DIVIDER_DARK = _to_jint(0xFF44474F)
 
 _EMPTY_STATES = jarray(jarray(jint))([[]])
+
+
+class _M3Palette:
+    @staticmethod
+    def _get_sys_color(ctx, name, fallback):
+        if ctx is not None:
+            try:
+                if int(Build.VERSION.SDK_INT) >= 31:
+                    res_id = int(ctx.getResources().getIdentifier(name, "color", "android"))
+                    if res_id != 0:
+                        return _to_jint(ctx.getColor(res_id))
+            except Exception:
+                pass
+        return _to_jint(fallback)
+
+    @classmethod
+    def resolve(cls, ctx=None):
+        return cls(ctx, _is_dark())
+
+    def __init__(self, ctx, is_dark):
+        self.dark = bool(is_dark)
+        if self.dark:
+            n900 = self._get_sys_color(ctx, "system_neutral1_900", 0xFF191C20)
+            n800 = self._get_sys_color(ctx, "system_neutral1_800", 0xFF2E3135)
+            n1000 = self._get_sys_color(ctx, "system_neutral1_1000", 0xFF0C0E12)
+            n100 = self._get_sys_color(ctx, "system_neutral1_100", 0xFFE2E2E9)
+            nv200 = self._get_sys_color(ctx, "system_neutral2_200", 0xFFC4C6D0)
+            nv400 = self._get_sys_color(ctx, "system_neutral2_400", 0xFF8E9099)
+            nv700 = self._get_sys_color(ctx, "system_neutral2_700", 0xFF44474F)
+
+            self.surface = _blend_color(n900, n1000, 0.55)
+            self.surface_container_low = _blend_color(n900, n1000, 0.25)
+            self.surface_container = _to_jint(n900)
+            self.surface_container_high = _blend_color(n900, n800, 0.45)
+            self.surface_container_highest = _blend_color(n900, n800, 0.85)
+
+            self.primary = self._get_sys_color(ctx, "system_accent1_200", 0xFFB0C6FF)
+            self.on_primary = self._get_sys_color(ctx, "system_accent1_800", 0xFF002D6E)
+            self.primary_container = self._get_sys_color(ctx, "system_accent1_700", 0xFF28437F)
+            self.on_primary_container = self._get_sys_color(ctx, "system_accent1_100", 0xFFD9E2FF)
+
+            self.secondary_container = self._get_sys_color(ctx, "system_accent2_700", 0xFF3E4759)
+            self.on_secondary_container = self._get_sys_color(ctx, "system_accent2_100", 0xFFDAE2F9)
+
+            self.on_surface = _to_jint(n100)
+            self.on_surface_variant = _to_jint(nv200)
+            self.outline = _to_jint(nv400)
+            self.outline_variant = _to_jint(nv700)
+
+            self.error = _to_jint(0xFFFFB4AB)
+            self.error_container = _to_jint(0xFF93000A)
+            self.on_error_container = _to_jint(0xFFFFDAD6)
+
+            self.ripple = _with_alpha(n100, 0.12)
+            self.ripple_primary = _with_alpha(self.primary, 0.22)
+        else:
+            n10 = self._get_sys_color(ctx, "system_neutral1_10", 0xFFFBFBFF)
+            n50 = self._get_sys_color(ctx, "system_neutral1_50", 0xFFF0F1F8)
+            n100 = self._get_sys_color(ctx, "system_neutral1_100", 0xFFE3E5EE)
+            n900 = self._get_sys_color(ctx, "system_neutral1_900", 0xFF1A1B20)
+            nv700 = self._get_sys_color(ctx, "system_neutral2_700", 0xFF45464F)
+            nv500 = self._get_sys_color(ctx, "system_neutral2_500", 0xFF757780)
+            nv200 = self._get_sys_color(ctx, "system_neutral2_200", 0xFFC5C6D0)
+
+            self.surface = _blend_color(n10, n50, 0.25)
+            self.surface_container_low = _blend_color(n10, n50, 0.55)
+            self.surface_container = _to_jint(n50)
+            self.surface_container_high = _blend_color(n50, n100, 0.50)
+            self.surface_container_highest = _to_jint(n100)
+
+            self.primary = self._get_sys_color(ctx, "system_accent1_600", 0xFF3E5AA9)
+            self.on_primary = _to_jint(0xFFFDFBFF)
+            self.primary_container = self._get_sys_color(ctx, "system_accent1_100", 0xFFD9E2FF)
+            self.on_primary_container = self._get_sys_color(ctx, "system_accent1_900", 0xFF001945)
+
+            self.secondary_container = self._get_sys_color(ctx, "system_accent2_100", 0xFFDAE2F9)
+            self.on_secondary_container = self._get_sys_color(ctx, "system_accent2_900", 0xFF131C2B)
+
+            self.on_surface = _to_jint(n900)
+            self.on_surface_variant = _to_jint(nv700)
+            self.outline = _to_jint(nv500)
+            self.outline_variant = _to_jint(nv200)
+
+            self.error = _to_jint(0xFFBA1A1A)
+            self.error_container = _to_jint(0xFFFFDAD6)
+            self.on_error_container = _to_jint(0xFF410002)
+
+            self.ripple = _with_alpha(n900, 0.10)
+            self.ripple_primary = _with_alpha(self.primary, 0.18)
+
+
+def _m3_shape(bg_color, top_radius_dp, bottom_radius_dp=None, stroke_color=0, stroke_dp=1):
+    if bottom_radius_dp is None:
+        bottom_radius_dp = top_radius_dp
+    t_r = float(AndroidUtilities.dp(top_radius_dp))
+    b_r = float(AndroidUtilities.dp(bottom_radius_dp))
+    gd = GradientDrawable()
+    gd.setColor(_to_jint(bg_color))
+    gd.setCornerRadii(jarray(jfloat)([t_r, t_r, t_r, t_r, b_r, b_r, b_r, b_r]))
+    if stroke_color != 0:
+        gd.setStroke(AndroidUtilities.dp(stroke_dp), _to_jint(stroke_color))
+    return gd
+
+
+def _m3_ripple(bg_color, ripple_color, top_radius_dp, bottom_radius_dp=None, stroke_color=0, stroke_dp=1):
+    if bottom_radius_dp is None:
+        bottom_radius_dp = top_radius_dp
+    content = _m3_shape(bg_color, top_radius_dp, bottom_radius_dp, stroke_color, stroke_dp)
+    mask = _m3_shape(0xFFFDFBFF, top_radius_dp, bottom_radius_dp, 0, 0)
+    try:
+        return RippleDrawable(_make_csl(_to_jint(ripple_color)), content, mask)
+    except Exception:
+        return content
+
+
+def _m3_haptic(view):
+    try:
+        if view is not None:
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    except Exception:
+        pass
+
+
+def _get_nav_bar_inset(ctx):
+    try:
+        h = int(AndroidUtilities.navigationBarHeight)
+        if h > 0:
+            return h
+    except Exception:
+        pass
+    try:
+        if ctx is not None:
+            res = ctx.getResources()
+            rid = int(res.getIdentifier("navigation_bar_height", "dimen", "android"))
+            if rid != 0:
+                return int(res.getDimensionPixelSize(rid))
+    except Exception:
+        pass
+    return 0
+
+
+def _m3_button(ctx, text, bg_color, fg_color, ripple_color, stroke_color=0,
+               pad_h_dp=18, pad_v_dp=10, text_size_dp=14, bold=True, on_click=None):
+    dp = AndroidUtilities.dp
+    btn = TextView(ctx)
+    btn.setText(text)
+    btn.setAllCaps(False)
+    btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, text_size_dp)
+    if bold:
+        btn.setTypeface(Typeface.DEFAULT_BOLD)
+    btn.setTextColor(_make_csl(_to_jint(fg_color)))
+    btn.setGravity(Gravity.CENTER)
+    btn.setPadding(dp(pad_h_dp), dp(pad_v_dp), dp(pad_h_dp), dp(pad_v_dp))
+    btn.setBackground(_m3_ripple(bg_color, ripple_color, 999, 999, stroke_color, 1))
+    btn.setClickable(True)
+    btn.setFocusable(True)
+    try:
+        btn.setElevation(0.0)
+        btn.setStateListAnimator(None)
+    except Exception:
+        pass
+    if on_click is not None:
+        def _wrapped(v, _cb=on_click):
+            _m3_haptic(v)
+            _cb(v)
+        btn.setOnClickListener(OnClickListener(_wrapped))
+    return btn
+
+
+def _m3_input(ctx, pal, hint="", text="", text_size_dp=15, bold=False):
+    dp = AndroidUtilities.dp
+    ed = EditTextBoldCursor(ctx)
+    ed.setHint(hint)
+    ed.setTextSize(TypedValue.COMPLEX_UNIT_DIP, text_size_dp)
+    if bold:
+        ed.setTypeface(Typeface.DEFAULT_BOLD)
+    ed.setTextColor(_make_csl(pal.on_surface))
+    _safe_set_hint_color(ed, _make_csl(pal.on_surface_variant))
+    try:
+        ed.setCursorColor(pal.primary)
+    except Exception:
+        pass
+    ed.setSingleLine(True)
+    ed.setBackground(_m3_shape(pal.surface_container_low, 12, 12, pal.outline_variant, 1))
+    ed.setPadding(dp(14), dp(11), dp(14), dp(11))
+    try:
+        ed.setElevation(0.0)
+    except Exception:
+        pass
+    if text:
+        ed.setText(text)
+    return ed
+
+
+def _m3_drag_handle(ctx, pal):
+    dp = AndroidUtilities.dp
+    handle = View(ctx)
+    handle.setBackground(_m3_shape(pal.outline_variant, 999, 999))
+    lp = LinearLayout.LayoutParams(dp(36), dp(4))
+    lp.gravity = Gravity.CENTER_HORIZONTAL
+    lp.topMargin = dp(10)
+    lp.bottomMargin = dp(12)
+    handle.setLayoutParams(lp)
+    return handle
+
+
+def _m3_checkbox(ctx, pal, is_done, size_dp=22, stroke_color=None):
+    dp = AndroidUtilities.dp
+    cs = dp(size_dp)
+    frame = FrameLayout(ctx)
+    cview = View(ctx)
+    chk = TextView(ctx)
+    chk.setText("✓")
+    chk.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12)
+    chk.setTypeface(Typeface.DEFAULT_BOLD)
+    chk.setGravity(Gravity.CENTER)
+    frame.addView(cview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    frame.addView(chk, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    _style_m3_checkbox(cview, chk, pal, is_done, stroke_color=stroke_color)
+    return frame, cview, chk, cs
+
+
+def _style_m3_checkbox(cview, chk, pal, is_done, stroke_color=None):
+    dp = AndroidUtilities.dp
+    bg = GradientDrawable()
+    bg.setShape(GradientDrawable.OVAL)
+    if is_done:
+        bg.setColor(_to_jint(pal.primary))
+        chk.setTextColor(_make_csl(pal.on_primary))
+        chk.setVisibility(View.VISIBLE)
+    else:
+        bg.setColor(_to_jint(0x00000000))
+        bg.setStroke(dp(2), _to_jint(stroke_color if stroke_color is not None else pal.outline))
+        chk.setVisibility(View.GONE)
+    cview.setBackground(bg)
+
+
+def _create_m3_sheet_dialog(ctx, content_view, cancel_on_touch_outside=False):
+    dlg = Dialog(ctx)
+    dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+    dlg.setCanceledOnTouchOutside(cancel_on_touch_outside)
+    wrapper = FrameLayout(ctx)
+    wrapper.addView(content_view, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    dlg.setContentView(wrapper)
+    win = dlg.getWindow()
+    if win is not None:
+        win.setBackgroundDrawable(ColorDrawable(0))
+        win.setGravity(Gravity.BOTTOM)
+        win.setLayout(MATCH_PARENT, WRAP_CONTENT)
+        try:
+            win.clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            )
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        except Exception:
+            pass
+    return dlg
+
+
+def _create_m3_center_dialog(ctx, content_view, cancel_on_touch_outside=True):
+    dp = AndroidUtilities.dp
+    dlg = Dialog(ctx)
+    dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+    dlg.setCanceledOnTouchOutside(cancel_on_touch_outside)
+    outer = FrameLayout(ctx)
+    outer.setPadding(dp(20), dp(20), dp(20), dp(20))
+    outer.addView(content_view, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    dlg.setContentView(outer)
+    win = dlg.getWindow()
+    if win is not None:
+        win.setBackgroundDrawable(ColorDrawable(0))
+        win.setGravity(Gravity.CENTER)
+        win.setLayout(MATCH_PARENT, WRAP_CONTENT)
+    return dlg
 
 _STRINGS = {
     "header_loc": {
@@ -508,34 +822,76 @@ def _get_mo_from_cell(cell):
 
 def _build_card(ctx, parsed, mo, key, card_tag):
     dp = AndroidUtilities.dp
+    pal = _M3Palette.resolve(ctx)
     is_out = mo.isOut()
-    text_color = _csl(Theme.key_chat_messageTextOut if is_out else Theme.key_chat_messageTextIn)
-    link_color = _csl(Theme.key_chat_messageLinkOut if is_out else Theme.key_chat_messageLinkIn)
-    divider_color = _divider()
+    try:
+        text_color_int = _to_jint(Theme.getColor(Theme.key_chat_messageTextOut if is_out else Theme.key_chat_messageTextIn))
+    except Exception:
+        text_color_int = pal.on_surface
+    text_color = _make_csl(text_color_int)
+    muted_text_color = _make_csl(_with_alpha(text_color_int, 0.72))
+    done_text_color = _make_csl(_with_alpha(text_color_int, 0.56))
+    divider_color = _with_alpha(text_color_int, 0.14)
+    row_ripple = _with_alpha(text_color_int, 0.10)
+    pending_stroke = _with_alpha(text_color_int, 0.42)
+
+    done_count = len(parsed["done"])
+    total_count = len(parsed["tasks"])
 
     card = LinearLayout(ctx)
     card.setOrientation(LinearLayout.VERTICAL)
     card.setTag(card_tag)
-    card.setPadding(dp(4), 0, dp(8), 0)
+    card.setPadding(dp(4), dp(2), dp(8), 0)
+
+    header_row = LinearLayout(ctx)
+    header_row.setOrientation(LinearLayout.HORIZONTAL)
+    header_row.setGravity(Gravity.CENTER_VERTICAL)
 
     title_tv = TextView(ctx)
     title_tv.setText(parsed["title"])
-    title_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
+    title_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5)
     title_tv.setTypeface(Typeface.DEFAULT_BOLD)
     title_tv.setTextColor(text_color)
-    card.addView(title_tv, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 2))
+    header_row.addView(title_tv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0))
+
+    badge_tv = TextView(ctx)
+    badge_tv.setText(str(done_count) + "/" + str(total_count))
+    badge_tv.setAllCaps(False)
+    badge_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5)
+    badge_tv.setTypeface(Typeface.DEFAULT_BOLD)
+    badge_tv.setTextColor(_make_csl(pal.on_primary_container))
+    badge_tv.setPadding(dp(9), dp(3), dp(9), dp(3))
+    badge_tv.setBackground(_m3_shape(pal.primary_container, 999, 999))
+    try:
+        badge_tv.setElevation(0.0)
+    except Exception:
+        pass
+    blp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+    blp.setMargins(dp(8), 0, 0, 0)
+    header_row.addView(badge_tv, blp)
+    card.addView(header_row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 2))
 
     if parsed["sub"]:
         sub_tv = TextView(ctx)
         sub_tv.setText(parsed["sub"])
         sub_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
         sub_tv.setTypeface(None, Typeface.ITALIC)
-        sub_tv.setTextColor(text_color)
-        card.addView(sub_tv, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 2))
+        sub_tv.setTextColor(muted_text_color)
+        card.addView(sub_tv, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 1, 0, 2))
 
-    sep1 = View(ctx)
-    sep1.setBackgroundColor(divider_color)
-    card.addView(sep1, LayoutHelper.createLinear(MATCH_PARENT, 1, 0, 6, 0, 4))
+    prog_track = LinearLayout(ctx)
+    prog_track.setOrientation(LinearLayout.HORIZONTAL)
+    prog_track.setBackground(_m3_shape(divider_color, 999, 999))
+    if total_count > 0:
+        if done_count > 0:
+            prog_fill = View(ctx)
+            prog_fill.setBackground(_m3_shape(pal.primary, 999, 999))
+            prog_track.addView(prog_fill, LinearLayout.LayoutParams(0, MATCH_PARENT, float(done_count)))
+        rem = total_count - done_count
+        if rem > 0:
+            prog_rem = View(ctx)
+            prog_track.addView(prog_rem, LinearLayout.LayoutParams(0, MATCH_PARENT, float(rem)))
+    card.addView(prog_track, LayoutHelper.createLinear(MATCH_PARENT, 4, 0, 7, 0, 7))
 
     done_set = set(parsed["done"])
     for i, task in enumerate(parsed["tasks"]):
@@ -545,43 +901,25 @@ def _build_card(ctx, parsed, mo, key, card_tag):
         row = LinearLayout(ctx)
         row.setOrientation(LinearLayout.HORIZONTAL)
         row.setGravity(Gravity.CENTER_VERTICAL)
-        row.setPadding(0, dp(5), 0, dp(5))
+        row.setPadding(dp(4), dp(6), dp(4), dp(6))
+        row.setBackground(_m3_ripple(0x00000000, row_ripple, 12, 12))
+        try:
+            row.setElevation(0.0)
+        except Exception:
+            pass
 
-        cs = dp(20)
+        frame, _cview, _chk, cs = _m3_checkbox(ctx, pal, is_done, size_dp=20, stroke_color=pending_stroke)
         clp = LinearLayout.LayoutParams(cs, cs)
         clp.setMargins(0, 0, dp(12), 0)
-
-        if is_done:
-            frame = FrameLayout(ctx)
-            frame.setLayoutParams(clp)
-            cview = View(ctx)
-            cbg = GradientDrawable()
-            cbg.setShape(GradientDrawable.OVAL)
-            cbg.setColor(link_color)
-            cview.setBackground(cbg)
-            frame.addView(cview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            chk = TextView(ctx)
-            chk.setText("✓")
-            chk.setTextColor(_make_csl(_CLR_WHITE))
-            chk.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12)
-            chk.setGravity(Gravity.CENTER)
-            frame.addView(chk, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            row.addView(frame)
-        else:
-            circle = View(ctx)
-            circle.setLayoutParams(clp)
-            cbg = GradientDrawable()
-            cbg.setShape(GradientDrawable.OVAL)
-            cbg.setStroke(dp(2), divider_color)
-            circle.setBackground(cbg)
-            row.addView(circle)
+        frame.setLayoutParams(clp)
+        row.addView(frame)
 
         task_tv = TextView(ctx)
         task_tv.setText(task)
         task_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
         if is_done:
             task_tv.setPaintFlags(task_tv.getPaintFlags() | 0x10)
-            task_tv.setTextColor(text_color)
+            task_tv.setTextColor(done_text_color)
         else:
             task_tv.setTextColor(text_color)
         tlp = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0)
@@ -589,6 +927,7 @@ def _build_card(ctx, parsed, mo, key, card_tag):
         row.addView(task_tv)
 
         def on_row_click(v, _key=key, _tid=tid):
+            _m3_haptic(v)
             if not _plugin_ref:
                 return
             data = _msg_data_cache.get(_key)
@@ -609,18 +948,16 @@ def _build_card(ctx, parsed, mo, key, card_tag):
 
     sep2 = View(ctx)
     sep2.setBackgroundColor(divider_color)
-    card.addView(sep2, LayoutHelper.createLinear(MATCH_PARENT, 1, 0, 4, 0, 4))
+    card.addView(sep2, LayoutHelper.createLinear(MATCH_PARENT, 1, 0, 5, 0, 6))
 
     footer_row = LinearLayout(ctx)
     footer_row.setOrientation(LinearLayout.VERTICAL)
     footer_row.setPadding(0, dp(2), 0, dp(14) if not mo.isOut() else 0)
 
-    done_count = len(parsed["done"])
-    total_count = len(parsed["tasks"])
     footer = TextView(ctx)
     footer.setText(_L("completed_count", done=done_count, total=total_count))
-    footer.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
-    footer.setTextColor(text_color)
+    footer.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5)
+    footer.setTextColor(muted_text_color)
     footer_row.addView(footer, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
 
     if mo.isOut():
@@ -628,14 +965,6 @@ def _build_card(ctx, parsed, mo, key, card_tag):
         edit_wrap.setOrientation(LinearLayout.HORIZONTAL)
         edit_wrap.setGravity(Gravity.CENTER)
         edit_wrap.setPadding(0, dp(8), 0, dp(14))
-        edit_wrap.setClickable(True)
-        edit_wrap.setFocusable(True)
-
-        edit_btn = TextView(ctx)
-        edit_btn.setText(_L("edit_btn"))
-        edit_btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
-        edit_btn.setTextColor(link_color)
-        edit_wrap.addView(edit_btn, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
 
         def on_edit_click(v, _key=key):
             if not _plugin_ref:
@@ -656,8 +985,19 @@ def _build_card(ctx, parsed, mo, key, card_tag):
             except Exception as e:
                 log("TodoList edit btn: " + str(e))
 
-        edit_wrap.setOnClickListener(OnClickListener(on_edit_click))
-        edit_btn.setOnClickListener(OnClickListener(on_edit_click))
+        edit_btn = _m3_button(
+            ctx,
+            _L("edit_btn"),
+            pal.secondary_container,
+            pal.on_secondary_container,
+            pal.ripple,
+            pad_h_dp=18,
+            pad_v_dp=6,
+            text_size_dp=13,
+            bold=True,
+            on_click=on_edit_click,
+        )
+        edit_wrap.addView(edit_btn, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
         footer_row.addView(edit_wrap, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
 
     card.addView(footer_row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
@@ -1246,19 +1586,20 @@ class AuthorChannelHelper:
         from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
         run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
-    def _create_card_content(self, act, title_text, message_text):
+    def _create_card_content(self, act, title_text, message_text, pal=None):
         try:
             from android.widget import LinearLayout, TextView, ImageView
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
-            from org.telegram.ui.ActionBar import Theme
 
             dp = AndroidUtilities.dp
+            if pal is None:
+                pal = _M3Palette.resolve(act)
 
             layout = LinearLayout(act)
             layout.setOrientation(LinearLayout.VERTICAL)
             layout.setGravity(Gravity.CENTER_HORIZONTAL)
-            layout.setPadding(dp(24), dp(20), dp(24), dp(10))
+            layout.setPadding(dp(24), dp(24), dp(24), dp(14))
 
             sticker_drawable = None
             if self.icon_sticker:
@@ -1266,14 +1607,14 @@ class AuthorChannelHelper:
                     import client_utils as _cu
                     _csd_fn = getattr(_cu, "create_sticker_drawable", None)
                     if callable(_csd_fn):
-                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(112), dp(112))
                 except Exception:
                     pass
 
             if sticker_drawable is not None:
                 iv = ImageView(act)
                 iv.setImageDrawable(sticker_drawable)
-                lp_iv = LinearLayout.LayoutParams(dp(120), dp(120))
+                lp_iv = LinearLayout.LayoutParams(dp(112), dp(112))
                 lp_iv.gravity = Gravity.CENTER_HORIZONTAL
                 lp_iv.bottomMargin = dp(14)
                 layout.addView(iv, lp_iv)
@@ -1281,9 +1622,9 @@ class AuthorChannelHelper:
             if title_text:
                 tt = TextView(act)
                 tt.setText(title_text)
-                tt.setTextSize(19.0)
+                tt.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20)
                 tt.setTypeface(AndroidUtilities.bold())
-                tt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                tt.setTextColor(_make_csl(pal.on_surface))
                 tt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_t = LinearLayout.LayoutParams(-1, -2)
                 lp_t.bottomMargin = dp(8)
@@ -1292,8 +1633,8 @@ class AuthorChannelHelper:
             if message_text:
                 mt = TextView(act)
                 mt.setText(message_text)
-                mt.setTextSize(15.0)
-                mt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                mt.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5)
+                mt.setTextColor(_make_csl(pal.on_surface_variant))
                 mt.setLineSpacing(float(dp(3)), 1.0)
                 mt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_m = LinearLayout.LayoutParams(-1, -2)
@@ -1316,42 +1657,65 @@ class AuthorChannelHelper:
 
                 links = self._get_links()
                 url = links.get("channel_url", "https://t.me/MaxExteraPlugins")
+                pal = _M3Palette.resolve(act)
+                dp = AndroidUtilities.dp
 
-                from ui.alert import AlertDialogBuilder
-                b = AlertDialogBuilder(act)
-                content = self._create_card_content(act, self.tr("install_card_title"), self.tr("install_card_msg"))
+                root = LinearLayout(act)
+                root.setOrientation(LinearLayout.VERTICAL)
+                root.setBackground(_m3_shape(pal.surface_container_high, 28, 28))
+                try:
+                    root.setElevation(0.0)
+                except Exception:
+                    pass
+
+                content = self._create_card_content(act, self.tr("install_card_title"), self.tr("install_card_msg"), pal=pal)
                 if content is not None:
-                    b.set_view(content)
-                else:
-                    b.set_title(self.tr("install_card_title"))
-                    b.set_message(self.tr("install_card_msg"))
+                    root.addView(content, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
 
-                def on_open_channel(dialog, which):
+                btn_col = LinearLayout(act)
+                btn_col.setOrientation(LinearLayout.VERTICAL)
+                btn_col.setPadding(dp(20), dp(4), dp(20), dp(20))
+
+                def on_open_channel(v):
                     self._dismiss_active_dialog()
                     self.plugin.set_setting("last_prompted_version", current_ver)
                     self._open_url(url)
 
-                def on_remind_later(dialog, which):
+                def on_remind_later(v):
                     self._dismiss_active_dialog()
                     self.plugin.set_setting("last_prompted_version", current_ver)
 
-                def on_never_show(dialog, which):
+                def on_never_show(v):
                     self._dismiss_active_dialog()
                     self.plugin.set_setting("never_show_sub_prompt", True)
                     self.plugin.set_setting("last_prompted_version", current_ver)
 
-                b.set_positive_button(self.tr("open_channel_btn"), on_open_channel)
-                b.set_neutral_button(self.tr("remind_later_btn"), on_remind_later)
-                b.set_negative_button(self.tr("never_show_btn"), on_never_show)
+                b_open = _m3_button(
+                    act, self.tr("open_channel_btn"),
+                    pal.primary, pal.on_primary, pal.ripple_primary,
+                    pad_h_dp=20, pad_v_dp=12, text_size_dp=14.5, on_click=on_open_channel
+                )
+                btn_col.addView(b_open, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 8))
 
-                def on_dismiss(builder):
-                    self.plugin.set_setting("last_prompted_version", current_ver)
-                try:
-                    b.set_on_dismiss_listener(on_dismiss)
-                except Exception:
-                    pass
+                b_later = _m3_button(
+                    act, self.tr("remind_later_btn"),
+                    pal.secondary_container, pal.on_secondary_container, pal.ripple,
+                    pad_h_dp=20, pad_v_dp=11, text_size_dp=14, on_click=on_remind_later
+                )
+                btn_col.addView(b_later, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 6))
 
-                self._active_dialog = b.show()
+                b_never = _m3_button(
+                    act, self.tr("never_show_btn"),
+                    0x00000000, pal.on_surface_variant, pal.ripple,
+                    pad_h_dp=20, pad_v_dp=10, text_size_dp=13.5, bold=False, on_click=on_never_show
+                )
+                btn_col.addView(b_never, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+                root.addView(btn_col, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+                dlg = _create_m3_center_dialog(act, root, cancel_on_touch_outside=True)
+                dlg.show()
+                self._active_dialog = dlg
                 self.plugin.set_setting("last_prompted_version", current_ver)
             except Exception:
                 pass
@@ -1441,7 +1805,7 @@ class TodoListPlugin(BasePlugin):
                         if line_size <= 0:
                             line_size = 15
                         ssb = SpannableStringBuilder(base_text)
-                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#01000000")), 0, ssb.length(), SPAN_EXCL)
+                        ssb.setSpan(ForegroundColorSpan(_to_jint(0x01000000)), 0, ssb.length(), SPAN_EXCL)
                         ssb.setSpan(AbsoluteSizeSpan(line_size, True), 0, ssb.length(), SPAN_EXCL)
                         mo.messageText = ssb
                     except Exception as e:
@@ -1668,85 +2032,192 @@ class TodoListPlugin(BasePlugin):
             ctx = frag.getParentActivity()
             if not ctx:
                 return
+            dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(ctx)
             title = parsed["title"]
             sub = parsed["sub"]
             tasks = parsed["tasks"]
             done = list(parsed["done"])
-            bld = AlertDialogBuilder(ctx)
-            bld.set_title(TODO_PREFIX + " " + title)
+
+            sheet = LinearLayout(ctx)
+            sheet.setOrientation(LinearLayout.VERTICAL)
+            sheet.setBackground(_m3_shape(pal.surface_container_high, 28, 0))
+            try:
+                sheet.setElevation(0.0)
+            except Exception:
+                pass
+
+            sheet.addView(_m3_drag_handle(ctx, pal))
+
+            hdr = LinearLayout(ctx)
+            hdr.setOrientation(LinearLayout.HORIZONTAL)
+            hdr.setGravity(Gravity.CENTER_VERTICAL)
+            hdr.setPadding(dp(24), dp(2), dp(24), dp(12))
+
+            hdr_text_col = LinearLayout(ctx)
+            hdr_text_col.setOrientation(LinearLayout.VERTICAL)
+
+            title_tv = TextView(ctx)
+            title_tv.setText(TODO_PREFIX + " " + title)
+            title_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20)
+            title_tv.setTypeface(Typeface.DEFAULT_BOLD)
+            title_tv.setTextColor(_make_csl(pal.on_surface))
+            hdr_text_col.addView(title_tv, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            if sub:
+                sub_tv = TextView(ctx)
+                sub_tv.setText(sub)
+                sub_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5)
+                sub_tv.setTextColor(_make_csl(pal.on_surface_variant))
+                hdr_text_col.addView(sub_tv, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 2, 0, 0))
+
+            hdr.addView(hdr_text_col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0))
+
+            counter_chip = TextView(ctx)
+            counter_chip.setAllCaps(False)
+            counter_chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5)
+            counter_chip.setTypeface(Typeface.DEFAULT_BOLD)
+            counter_chip.setTextColor(_make_csl(pal.on_primary_container))
+            counter_chip.setPadding(dp(12), dp(5), dp(12), dp(5))
+            counter_chip.setBackground(_m3_shape(pal.primary_container, 999, 999))
+            try:
+                counter_chip.setElevation(0.0)
+            except Exception:
+                pass
+            clp_chip = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
+            clp_chip.setMargins(dp(12), 0, 0, 0)
+            hdr.addView(counter_chip, clp_chip)
+            sheet.addView(hdr, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
             scroll = ScrollView(ctx)
+            try:
+                scroll.setOverScrollMode(View.OVER_SCROLL_NEVER)
+            except Exception:
+                pass
             cont = LinearLayout(ctx)
             cont.setOrientation(LinearLayout.VERTICAL)
-            cont.setPadding(
-                AndroidUtilities.dp(24), AndroidUtilities.dp(8),
-                AndroidUtilities.dp(24), AndroidUtilities.dp(8))
+            cont.setPadding(dp(16), dp(2), dp(16), dp(8))
+
             states = []
+            total_tasks = len(tasks)
+
+            def update_counter():
+                c_done = sum(1 for x in states if x["done"])
+                counter_chip.setText(str(c_done) + "/" + str(total_tasks))
+
             for i, t in enumerate(tasks):
                 tid = i + 1
                 is_done = tid in done
                 row = LinearLayout(ctx)
                 row.setOrientation(LinearLayout.HORIZONTAL)
                 row.setGravity(Gravity.CENTER_VERTICAL)
-                row.setPadding(0, AndroidUtilities.dp(8), 0, AndroidUtilities.dp(8))
-                cs = AndroidUtilities.dp(22)
-                c = View(ctx)
+                row.setPadding(dp(16), dp(13), dp(16), dp(13))
+                try:
+                    row.setElevation(0.0)
+                except Exception:
+                    pass
+
+                frame, cview, chk, cs = _m3_checkbox(ctx, pal, is_done, size_dp=22)
                 cp = LinearLayout.LayoutParams(cs, cs)
-                cp.setMargins(0, 0, AndroidUtilities.dp(14), 0)
-                c.setLayoutParams(cp)
-                row.addView(c)
+                cp.setMargins(0, 0, dp(14), 0)
+                frame.setLayoutParams(cp)
+                row.addView(frame)
+
                 lb = TextView(ctx)
                 lb.setText(t)
                 lb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
                 lp = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0)
                 lb.setLayoutParams(lp)
                 row.addView(lb)
-                st = {"done": is_done, "c": c, "lb": lb}
+
+                st = {"done": is_done, "row": row, "cview": cview, "chk": chk, "lb": lb}
 
                 def upd(s):
-                    bg = GradientDrawable()
-                    bg.setShape(GradientDrawable.OVAL)
+                    _style_m3_checkbox(s["cview"], s["chk"], pal, s["done"])
                     if s["done"]:
-                        bg.setColor(_CLR_BLUE)
-                        s["lb"].setTextColor(_fg_hint())
+                        s["row"].setBackground(_m3_ripple(pal.secondary_container, pal.ripple, 20, 20))
+                        s["lb"].setTextColor(_make_csl(pal.on_surface_variant))
                         s["lb"].setPaintFlags(s["lb"].getPaintFlags() | 0x10)
                     else:
-                        bg.setStroke(AndroidUtilities.dp(2), _CLR_GRAY)
-                        s["lb"].setTextColor(_fg())
+                        s["row"].setBackground(_m3_ripple(pal.surface_container_low, pal.ripple, 20, 20))
+                        s["lb"].setTextColor(_make_csl(pal.on_surface))
                         s["lb"].setPaintFlags(s["lb"].getPaintFlags() & ~0x10)
-                    s["c"].setBackground(bg)
 
                 upd(st)
 
                 def on_click(v, s=st):
+                    _m3_haptic(v)
                     s["done"] = not s["done"]
                     upd(s)
+                    update_counter()
 
                 row.setOnClickListener(OnClickListener(on_click))
                 row.setClickable(True)
                 states.append(st)
-                cont.addView(row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
-            scroll.addView(cont, LayoutHelper.createFrame(MATCH_PARENT, WRAP_CONTENT))
-            bld.set_view(scroll)
+                cont.addView(row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 8))
 
-            def on_save(b, w):
+            update_counter()
+            scroll.addView(cont, LayoutHelper.createFrame(MATCH_PARENT, WRAP_CONTENT))
+            sheet.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1.0))
+
+            nav_inset = _get_nav_bar_inset(ctx)
+            bar = LinearLayout(ctx)
+            bar.setOrientation(LinearLayout.HORIZONTAL)
+            bar.setGravity(Gravity.CENTER_VERTICAL)
+            bar.setPadding(dp(16), dp(12), dp(16), dp(16) + nav_inset)
+
+            dlg_holder = [None]
+
+            def on_cancel(v):
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
+
+            def on_edit(v):
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
+                nd = [idx + 1 for idx, s in enumerate(states) if s["done"]]
+                p2 = {"title": title, "sub": sub, "tasks": tasks, "done": nd}
+                run_on_ui_thread(lambda: self._show_edit(frag, msg, p2))
+
+            def on_save(v):
                 nd = [idx + 1 for idx, s in enumerate(states) if s["done"]]
                 html = build_html(title, sub, tasks, nd)
                 try:
                     edit_message(msg, text=html, parse_mode="HTML")
                 except Exception as e:
                     log("TodoList save: " + str(e))
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
 
-            def on_edit(b, w):
-                bld.dismiss()
-                nd = [idx + 1 for idx, s in enumerate(states) if s["done"]]
-                p2 = {"title": title, "sub": sub, "tasks": tasks, "done": nd}
-                run_on_ui_thread(lambda: self._show_edit(frag, msg, p2))
+            b_cancel = _m3_button(
+                ctx, LocaleController.getString(R_tg.string.Cancel),
+                0x00000000, pal.on_surface_variant, pal.ripple,
+                pad_h_dp=14, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_cancel
+            )
+            bar.addView(b_cancel, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
 
-            bld.set_positive_button(_L("save_btn", self), on_save)
-            bld.set_neutral_button(_L("edit_neutral_btn", self), on_edit)
-            bld.set_negative_button(LocaleController.getString(R_tg.string.Cancel), None)
-            bld.set_canceled_on_touch_outside(False)
-            bld.show()
+            spacer = View(ctx)
+            bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1.0))
+
+            b_edit = _m3_button(
+                ctx, _L("edit_neutral_btn", self),
+                pal.secondary_container, pal.on_secondary_container, pal.ripple,
+                pad_h_dp=16, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_edit
+            )
+            bar.addView(b_edit, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT, 0, 0, 8, 0))
+
+            b_save = _m3_button(
+                ctx, _L("save_btn", self),
+                pal.primary, pal.on_primary, pal.ripple_primary,
+                pad_h_dp=20, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_save
+            )
+            bar.addView(b_save, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
+
+            sheet.addView(bar, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            dlg = _create_m3_sheet_dialog(ctx, sheet, cancel_on_touch_outside=False)
+            dlg_holder[0] = dlg
+            dlg.show()
         except Exception as e:
             log("TodoList toggle dialog: " + str(e))
 
@@ -1755,39 +2226,54 @@ class TodoListPlugin(BasePlugin):
             ctx = frag.getParentActivity()
             if not ctx:
                 return
+            dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(ctx)
             ti = []
-            bld = AlertDialogBuilder(ctx)
-            bld.set_title(_L("edit_todo_title", self))
+
+            sheet = LinearLayout(ctx)
+            sheet.setOrientation(LinearLayout.VERTICAL)
+            sheet.setBackground(_m3_shape(pal.surface_container_high, 28, 0))
+            try:
+                sheet.setElevation(0.0)
+            except Exception:
+                pass
+
+            sheet.addView(_m3_drag_handle(ctx, pal))
+
+            title_hdr = TextView(ctx)
+            title_hdr.setText(_L("edit_todo_title", self))
+            title_hdr.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20)
+            title_hdr.setTypeface(Typeface.DEFAULT_BOLD)
+            title_hdr.setTextColor(_make_csl(pal.on_surface))
+            title_hdr.setPadding(dp(24), dp(2), dp(24), dp(12))
+            sheet.addView(title_hdr, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
             scroll = ScrollView(ctx)
+            try:
+                scroll.setOverScrollMode(View.OVER_SCROLL_NEVER)
+            except Exception:
+                pass
             cont = LinearLayout(ctx)
             cont.setOrientation(LinearLayout.VERTICAL)
-            cont.setPadding(
-                AndroidUtilities.dp(24), AndroidUtilities.dp(8),
-                AndroidUtilities.dp(24), AndroidUtilities.dp(8))
-            te = EditTextBoldCursor(ctx)
-            te.setHint(_L("list_title_hint", self))
-            te.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-            te.setTextColor(_fg())
-            _safe_set_hint_color(te, _fg_hint())
-            te.setSingleLine(True)
-            te.setBackground(None)
-            te.setPadding(0, AndroidUtilities.dp(8), 0, AndroidUtilities.dp(4))
-            te.setText(parsed["title"])
-            cont.addView(te, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
-            se = EditTextBoldCursor(ctx)
-            se.setHint(_L("subtitle_hint", self))
-            se.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
-            se.setTextColor(_fg())
-            _safe_set_hint_color(se, _fg_hint())
-            se.setSingleLine(True)
-            se.setBackground(None)
-            se.setPadding(0, AndroidUtilities.dp(4), 0, AndroidUtilities.dp(8))
-            if parsed["sub"]:
-                se.setText(parsed["sub"])
-            cont.addView(se, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
-            dv = View(ctx)
-            dv.setBackgroundColor(_divider())
-            cont.addView(dv, LayoutHelper.createLinear(MATCH_PARENT, 1, 0, 4, 0, 8))
+            cont.setPadding(dp(16), dp(2), dp(16), dp(8))
+
+            meta_card = LinearLayout(ctx)
+            meta_card.setOrientation(LinearLayout.VERTICAL)
+            meta_card.setPadding(dp(14), dp(14), dp(14), dp(14))
+            meta_card.setBackground(_m3_shape(pal.surface_container, 20, 20))
+            try:
+                meta_card.setElevation(0.0)
+            except Exception:
+                pass
+
+            te = _m3_input(ctx, pal, hint=_L("list_title_hint", self), text=parsed["title"], text_size_dp=16, bold=True)
+            meta_card.addView(te, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 10))
+
+            se = _m3_input(ctx, pal, hint=_L("subtitle_hint", self), text=parsed["sub"] or "", text_size_dp=14, bold=False)
+            meta_card.addView(se, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            cont.addView(meta_card, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 12))
+
             tc = LinearLayout(ctx)
             tc.setOrientation(LinearLayout.VERTICAL)
             cont.addView(tc, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
@@ -1799,58 +2285,59 @@ class TodoListPlugin(BasePlugin):
                 row = LinearLayout(ctx)
                 row.setOrientation(LinearLayout.HORIZONTAL)
                 row.setGravity(Gravity.CENTER_VERTICAL)
-                row.setPadding(0, AndroidUtilities.dp(4), 0, AndroidUtilities.dp(4))
-                ci = View(ctx)
-                cs = AndroidUtilities.dp(18)
+                row.setPadding(dp(12), dp(8), dp(8), dp(8))
+                row.setBackground(_m3_shape(pal.surface_container, 20, 20))
+                try:
+                    row.setElevation(0.0)
+                except Exception:
+                    pass
+
+                frame, cview, chk, cs = _m3_checkbox(ctx, pal, is_done, size_dp=22)
                 cp = LinearLayout.LayoutParams(cs, cs)
-                cp.setMargins(0, 0, AndroidUtilities.dp(12), 0)
-                ci.setLayoutParams(cp)
-                bg = GradientDrawable()
-                bg.setShape(GradientDrawable.OVAL)
-                if is_done:
-                    bg.setColor(_CLR_BLUE)
-                else:
-                    bg.setStroke(AndroidUtilities.dp(2), _CLR_GRAY)
-                ci.setBackground(bg)
-                row.addView(ci)
-                ed = EditTextBoldCursor(ctx)
-                ed.setHint(_L("task_hint", self, num=len(ti) + 1))
-                ed.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
-                ed.setTextColor(_fg())
-                _safe_set_hint_color(ed, _fg_hint())
-                ed.setSingleLine(True)
-                ed.setBackground(None)
-                if init:
-                    ed.setText(init)
+                cp.setMargins(0, 0, dp(10), 0)
+                frame.setLayoutParams(cp)
+                frame.setClickable(True)
+                row.addView(frame)
+
+                ed = _m3_input(ctx, pal, hint=_L("task_hint", self, num=len(ti) + 1), text=init, text_size_dp=14.5, bold=False)
                 if is_done:
                     ed.setPaintFlags(ed.getPaintFlags() | 0x10)
+                    ed.setTextColor(_make_csl(pal.on_surface_variant))
                 ep = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0)
                 ed.setLayoutParams(ep)
                 row.addView(ed)
-                st = {"done": is_done, "circle": ci}
 
-                def toggle_done(v, s=st, e_ed=ed, e_ci=ci):
+                st = {"done": is_done, "cview": cview, "chk": chk}
+
+                def toggle_done(v, s=st, e_ed=ed):
+                    _m3_haptic(v)
                     s["done"] = not s["done"]
-                    bg2 = GradientDrawable()
-                    bg2.setShape(GradientDrawable.OVAL)
+                    _style_m3_checkbox(s["cview"], s["chk"], pal, s["done"])
                     if s["done"]:
-                        bg2.setColor(_CLR_BLUE)
                         e_ed.setPaintFlags(e_ed.getPaintFlags() | 0x10)
+                        e_ed.setTextColor(_make_csl(pal.on_surface_variant))
                     else:
-                        bg2.setStroke(AndroidUtilities.dp(2), _CLR_GRAY)
                         e_ed.setPaintFlags(e_ed.getPaintFlags() & ~0x10)
-                    e_ci.setBackground(bg2)
+                        e_ed.setTextColor(_make_csl(pal.on_surface))
 
-                ci.setOnClickListener(OnClickListener(toggle_done))
+                frame.setOnClickListener(OnClickListener(toggle_done))
+
                 rb = TextView(ctx)
                 rb.setText("✕")
-                rb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18)
-                rb.setTextColor(_fg_hint())
-                rb.setPadding(AndroidUtilities.dp(12), 0, 0, 0)
+                rb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
+                rb.setTextColor(_make_csl(pal.on_surface_variant))
+                rb.setGravity(Gravity.CENTER)
+                rb.setBackground(_m3_ripple(0x00000000, pal.ripple, 999, 999))
+                rb.setClickable(True)
+                rlp = LinearLayout.LayoutParams(dp(34), dp(34))
+                rlp.setMargins(dp(6), 0, 0, 0)
+                rb.setLayoutParams(rlp)
+
                 entry = {"row": row, "input": ed, "state": st}
                 ti.append(entry)
 
                 def rm(v, e=entry):
+                    _m3_haptic(v)
                     if e in ti:
                         ti.remove(e)
                         tc.removeView(e["row"])
@@ -1859,22 +2346,35 @@ class TodoListPlugin(BasePlugin):
 
                 rb.setOnClickListener(OnClickListener(rm))
                 row.addView(rb)
-                tc.addView(row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+                tc.addView(row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 8))
 
             for i, t in enumerate(parsed["tasks"]):
                 add_row(t, (i + 1) in parsed["done"])
 
-            al = TextView(ctx)
-            al.setText(_L("add_task_btn", self))
-            al.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
-            al.setTextColor(_fg_blue())
-            al.setPadding(0, AndroidUtilities.dp(12), 0, AndroidUtilities.dp(4))
-            al.setOnClickListener(OnClickListener(lambda v: add_row()))
-            cont.addView(al, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
-            scroll.addView(cont, LayoutHelper.createFrame(MATCH_PARENT, WRAP_CONTENT))
-            bld.set_view(scroll)
+            add_btn = _m3_button(
+                ctx, _L("add_task_btn", self),
+                pal.secondary_container, pal.on_secondary_container, pal.ripple,
+                pad_h_dp=18, pad_v_dp=10, text_size_dp=14, bold=True,
+                on_click=lambda v: add_row()
+            )
+            cont.addView(add_btn, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 4, 0, 4))
 
-            def on_save(b, w):
+            scroll.addView(cont, LayoutHelper.createFrame(MATCH_PARENT, WRAP_CONTENT))
+            sheet.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1.0))
+
+            nav_inset = _get_nav_bar_inset(ctx)
+            bar = LinearLayout(ctx)
+            bar.setOrientation(LinearLayout.HORIZONTAL)
+            bar.setGravity(Gravity.CENTER_VERTICAL)
+            bar.setPadding(dp(16), dp(12), dp(16), dp(16) + nav_inset)
+
+            dlg_holder = [None]
+
+            def on_cancel(v):
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
+
+            def on_save(v):
                 tt = te.getText().toString().strip()
                 if not tt:
                     BulletinHelper.show_error(_L("enter_title_err", self), frag)
@@ -1882,7 +2382,7 @@ class TodoListPlugin(BasePlugin):
                 if len(tt) > MAX_TITLE_LEN:
                     BulletinHelper.show_error(_L("title_long_err", self), frag)
                     return
-                st = se.getText().toString().strip()
+                st_text = se.getText().toString().strip()
                 tasks = []
                 done = []
                 for idx, e in enumerate(ti):
@@ -1894,16 +2394,36 @@ class TodoListPlugin(BasePlugin):
                 if not tasks:
                     BulletinHelper.show_error(_L("add_one_task_err", self), frag)
                     return
-                html = build_html(tt, st, tasks, done)
+                html = build_html(tt, st_text, tasks, done)
                 try:
                     edit_message(msg, text=html, parse_mode="HTML")
                 except Exception as e:
                     log("TodoList edit save: " + str(e))
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
 
-            bld.set_positive_button(_L("save_btn", self), on_save)
-            bld.set_negative_button(LocaleController.getString(R_tg.string.Cancel), None)
-            bld.set_canceled_on_touch_outside(False)
-            bld.show()
+            b_cancel = _m3_button(
+                ctx, LocaleController.getString(R_tg.string.Cancel),
+                0x00000000, pal.on_surface_variant, pal.ripple,
+                pad_h_dp=16, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_cancel
+            )
+            bar.addView(b_cancel, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
+
+            spacer = View(ctx)
+            bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1.0))
+
+            b_save = _m3_button(
+                ctx, _L("save_btn", self),
+                pal.primary, pal.on_primary, pal.ripple_primary,
+                pad_h_dp=22, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_save
+            )
+            bar.addView(b_save, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
+
+            sheet.addView(bar, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            dlg = _create_m3_sheet_dialog(ctx, sheet, cancel_on_touch_outside=False)
+            dlg_holder[0] = dlg
+            dlg.show()
         except Exception as e:
             log("TodoList edit dialog: " + str(e))
 
@@ -1924,36 +2444,54 @@ class TodoListPlugin(BasePlugin):
             ctx = frag.getParentActivity()
             if not ctx:
                 return
+            dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(ctx)
             ti = []
-            bld = AlertDialogBuilder(ctx)
-            bld.set_title(_L("new_todo_title", self))
+
+            sheet = LinearLayout(ctx)
+            sheet.setOrientation(LinearLayout.VERTICAL)
+            sheet.setBackground(_m3_shape(pal.surface_container_high, 28, 0))
+            try:
+                sheet.setElevation(0.0)
+            except Exception:
+                pass
+
+            sheet.addView(_m3_drag_handle(ctx, pal))
+
+            title_hdr = TextView(ctx)
+            title_hdr.setText(TODO_PREFIX + " " + _L("new_todo_title", self))
+            title_hdr.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20)
+            title_hdr.setTypeface(Typeface.DEFAULT_BOLD)
+            title_hdr.setTextColor(_make_csl(pal.on_surface))
+            title_hdr.setPadding(dp(24), dp(2), dp(24), dp(12))
+            sheet.addView(title_hdr, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
             scroll = ScrollView(ctx)
+            try:
+                scroll.setOverScrollMode(View.OVER_SCROLL_NEVER)
+            except Exception:
+                pass
             cont = LinearLayout(ctx)
             cont.setOrientation(LinearLayout.VERTICAL)
-            cont.setPadding(
-                AndroidUtilities.dp(24), AndroidUtilities.dp(8),
-                AndroidUtilities.dp(24), AndroidUtilities.dp(8))
-            te = EditTextBoldCursor(ctx)
-            te.setHint(_L("list_title_hint", self))
-            te.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-            te.setTextColor(_fg())
-            _safe_set_hint_color(te, _fg_hint())
-            te.setSingleLine(True)
-            te.setBackground(None)
-            te.setPadding(0, AndroidUtilities.dp(8), 0, AndroidUtilities.dp(4))
-            cont.addView(te, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
-            se = EditTextBoldCursor(ctx)
-            se.setHint(_L("subtitle_hint", self))
-            se.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
-            se.setTextColor(_fg())
-            _safe_set_hint_color(se, _fg_hint())
-            se.setSingleLine(True)
-            se.setBackground(None)
-            se.setPadding(0, AndroidUtilities.dp(4), 0, AndroidUtilities.dp(8))
-            cont.addView(se, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
-            dv = View(ctx)
-            dv.setBackgroundColor(_divider())
-            cont.addView(dv, LayoutHelper.createLinear(MATCH_PARENT, 1, 0, 4, 0, 8))
+            cont.setPadding(dp(16), dp(2), dp(16), dp(8))
+
+            meta_card = LinearLayout(ctx)
+            meta_card.setOrientation(LinearLayout.VERTICAL)
+            meta_card.setPadding(dp(14), dp(14), dp(14), dp(14))
+            meta_card.setBackground(_m3_shape(pal.surface_container, 20, 20))
+            try:
+                meta_card.setElevation(0.0)
+            except Exception:
+                pass
+
+            te = _m3_input(ctx, pal, hint=_L("list_title_hint", self), text="", text_size_dp=16, bold=True)
+            meta_card.addView(te, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 10))
+
+            se = _m3_input(ctx, pal, hint=_L("subtitle_hint", self), text="", text_size_dp=14, bold=False)
+            meta_card.addView(se, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            cont.addView(meta_card, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 12))
+
             tc = LinearLayout(ctx)
             tc.setOrientation(LinearLayout.VERTICAL)
             cont.addView(tc, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
@@ -1965,38 +2503,40 @@ class TodoListPlugin(BasePlugin):
                 row = LinearLayout(ctx)
                 row.setOrientation(LinearLayout.HORIZONTAL)
                 row.setGravity(Gravity.CENTER_VERTICAL)
-                row.setPadding(0, AndroidUtilities.dp(4), 0, AndroidUtilities.dp(4))
-                ci = View(ctx)
-                cs = AndroidUtilities.dp(18)
+                row.setPadding(dp(12), dp(8), dp(8), dp(8))
+                row.setBackground(_m3_shape(pal.surface_container, 20, 20))
+                try:
+                    row.setElevation(0.0)
+                except Exception:
+                    pass
+
+                frame, _cview, _chk, cs = _m3_checkbox(ctx, pal, False, size_dp=20)
                 cp = LinearLayout.LayoutParams(cs, cs)
-                cp.setMargins(0, 0, AndroidUtilities.dp(12), 0)
-                ci.setLayoutParams(cp)
-                bg = GradientDrawable()
-                bg.setShape(GradientDrawable.OVAL)
-                bg.setStroke(AndroidUtilities.dp(2), _CLR_GRAY)
-                ci.setBackground(bg)
-                row.addView(ci)
-                ed = EditTextBoldCursor(ctx)
-                ed.setHint(_L("task_hint", self, num=len(ti) + 1))
-                ed.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
-                ed.setTextColor(_fg())
-                _safe_set_hint_color(ed, _fg_hint())
-                ed.setSingleLine(True)
-                ed.setBackground(None)
-                if init:
-                    ed.setText(init)
+                cp.setMargins(0, 0, dp(10), 0)
+                frame.setLayoutParams(cp)
+                row.addView(frame)
+
+                ed = _m3_input(ctx, pal, hint=_L("task_hint", self, num=len(ti) + 1), text=init, text_size_dp=14.5, bold=False)
                 ep = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0)
                 ed.setLayoutParams(ep)
                 row.addView(ed)
+
                 rb = TextView(ctx)
                 rb.setText("✕")
-                rb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18)
-                rb.setTextColor(_fg_hint())
-                rb.setPadding(AndroidUtilities.dp(12), 0, 0, 0)
+                rb.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
+                rb.setTextColor(_make_csl(pal.on_surface_variant))
+                rb.setGravity(Gravity.CENTER)
+                rb.setBackground(_m3_ripple(0x00000000, pal.ripple, 999, 999))
+                rb.setClickable(True)
+                rlp = LinearLayout.LayoutParams(dp(34), dp(34))
+                rlp.setMargins(dp(6), 0, 0, 0)
+                rb.setLayoutParams(rlp)
+
                 entry = {"row": row, "input": ed}
                 ti.append(entry)
 
                 def rm(v, e=entry):
+                    _m3_haptic(v)
                     if e in ti:
                         ti.remove(e)
                         tc.removeView(e["row"])
@@ -2005,21 +2545,35 @@ class TodoListPlugin(BasePlugin):
 
                 rb.setOnClickListener(OnClickListener(rm))
                 row.addView(rb)
-                tc.addView(row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+                tc.addView(row, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 0, 0, 8))
 
             add_row()
             add_row()
-            al = TextView(ctx)
-            al.setText(_L("add_task_btn", self))
-            al.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
-            al.setTextColor(_fg_blue())
-            al.setPadding(0, AndroidUtilities.dp(12), 0, AndroidUtilities.dp(4))
-            al.setOnClickListener(OnClickListener(lambda v: add_row()))
-            cont.addView(al, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            add_btn = _m3_button(
+                ctx, _L("add_task_btn", self),
+                pal.secondary_container, pal.on_secondary_container, pal.ripple,
+                pad_h_dp=18, pad_v_dp=10, text_size_dp=14, bold=True,
+                on_click=lambda v: add_row()
+            )
+            cont.addView(add_btn, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT, 0, 4, 0, 4))
+
             scroll.addView(cont, LayoutHelper.createFrame(MATCH_PARENT, WRAP_CONTENT))
-            bld.set_view(scroll)
+            sheet.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1.0))
 
-            def on_send(b, w):
+            nav_inset = _get_nav_bar_inset(ctx)
+            bar = LinearLayout(ctx)
+            bar.setOrientation(LinearLayout.HORIZONTAL)
+            bar.setGravity(Gravity.CENTER_VERTICAL)
+            bar.setPadding(dp(16), dp(12), dp(16), dp(16) + nav_inset)
+
+            dlg_holder = [None]
+
+            def on_cancel(v):
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
+
+            def on_send(v):
                 tt = te.getText().toString().strip()
                 if not tt:
                     BulletinHelper.show_error(_L("enter_title_err", self), frag)
@@ -2027,7 +2581,7 @@ class TodoListPlugin(BasePlugin):
                 if len(tt) > MAX_TITLE_LEN:
                     BulletinHelper.show_error(_L("title_long_err", self), frag)
                     return
-                st = se.getText().toString().strip()
+                st_text = se.getText().toString().strip()
                 tasks = []
                 for e in ti:
                     t = e["input"].getText().toString().strip()
@@ -2036,17 +2590,37 @@ class TodoListPlugin(BasePlugin):
                 if not tasks:
                     BulletinHelper.show_error(_L("add_one_task_err", self), frag)
                     return
-                html = build_html(tt, st, tasks)
+                html = build_html(tt, st_text, tasks)
                 reply_msg = _build_topic_reply(did, topic_id)
                 if reply_msg is not None:
                     send_text(did, html, parse_mode="HTML", replyToMsg=reply_msg, replyToTopMsg=reply_msg)
                 else:
                     send_text(did, html, parse_mode="HTML")
+                if dlg_holder[0] is not None:
+                    dlg_holder[0].dismiss()
 
-            bld.set_positive_button(_L("send_btn", self), on_send)
-            bld.set_negative_button(LocaleController.getString(R_tg.string.Cancel), None)
-            bld.set_canceled_on_touch_outside(False)
-            bld.show()
+            b_cancel = _m3_button(
+                ctx, LocaleController.getString(R_tg.string.Cancel),
+                0x00000000, pal.on_surface_variant, pal.ripple,
+                pad_h_dp=16, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_cancel
+            )
+            bar.addView(b_cancel, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
+
+            spacer = View(ctx)
+            bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1.0))
+
+            b_send = _m3_button(
+                ctx, _L("send_btn", self),
+                pal.primary, pal.on_primary, pal.ripple_primary,
+                pad_h_dp=22, pad_v_dp=10, text_size_dp=14, bold=True, on_click=on_send
+            )
+            bar.addView(b_send, LayoutHelper.createLinear(WRAP_CONTENT, WRAP_CONTENT))
+
+            sheet.addView(bar, LayoutHelper.createLinear(MATCH_PARENT, WRAP_CONTENT))
+
+            dlg = _create_m3_sheet_dialog(ctx, sheet, cancel_on_touch_outside=False)
+            dlg_holder[0] = dlg
+            dlg.show()
         except Exception as e:
             log("TodoList create: " + str(e))
 
